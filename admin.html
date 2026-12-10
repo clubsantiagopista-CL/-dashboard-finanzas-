@@ -213,14 +213,15 @@ async function fetchAll(table, select='*', order='id') {
     return out;
 }
 async function loadAll() {
-    const [socios, aliases, novs, txs, aperturas, metas, auspiciadores, recordatorios, visitas] = await Promise.all([
+    const [socios, aliases, novs, txs, aperturas, metas, auspiciadores, recordatorios, visitas, periodos, ajustes] = await Promise.all([
         fetchAll('socios'), fetchAll('alias_socio'), fetchAll('novedades'), fetchAll('transacciones_banco'),
         fetchAll('saldos_apertura', '*', 'socio_id'), fetchAll('metas'), fetchAll('auspiciadores'), fetchAll('recordatorios'),
         fetchAll('visitas_estado', 'socio_id,dispositivo,created_at').catch(() => []),
+        fetchAll('periodos_socio').catch(() => []), fetchAll('ajustes_deuda').catch(() => []),
     ]);
     const { data: cartolas } = await sb.from('cartolas').select('*').order('created_at', { ascending:false }).limit(1000);
     const { data: config } = await sb.from('config_club').select('*').eq('id', 1).maybeSingle();
-    Object.assign(state, { socios, aliases, novs, txs, aperturas, metas, auspiciadores, recordatorios, visitas, config, cartolas: cartolas || [] });
+    Object.assign(state, { socios, aliases, novs, txs, aperturas, metas, auspiciadores, recordatorios, visitas, periodos, ajustes, config, cartolas: cartolas || [] });
 }
 
 // ============================================================
@@ -692,6 +693,13 @@ async function saveSocio(ev) {
         fecha_ingreso: v('fecha_ingreso') || null, fecha_salida: v('fecha_salida') || null, rol: v('rol'),
     };
     if (!rec.rut || !rec.nombre) return toast('RUT y nombre son obligatorios', 'err');
+    const prev = state.editSocio !== 'new' ? socioById(state.editSocio) : null;
+    if (prev && isSalida(prev.estado) && !isSalida(rec.estado)) {
+        if (confirm(`${prev.nombre} está ${prev.estado}. Para que vuelva al club usa "Reincorporar": registra la fecha de reingreso y, si corresponde, la condonación de su deuda.\n\n¿Abrir Reincorporar ahora? (Cancelar = guardar igual desde la ficha; el reingreso quedaría con fecha de hoy)`)) {
+            state.editSocio = null; abrirModal('reincorporar', prev.id); return;
+        }
+    }
+    if (!isSalida(rec.estado)) rec.fecha_salida = null;   // la salida queda en el historial de períodos
     await withBusy('Guardando socio...', async () => {
         const q = state.editSocio === 'new' ? sb.from('socios').insert(rec) : sb.from('socios').update(rec).eq('id', state.editSocio);
         const { error } = await q; if (error) throw error;
@@ -749,22 +757,36 @@ function computeEstado() {
     });
 
     const aperBy = new Map((state.aperturas || []).map(a => [a.socio_id, a]));
+    // Períodos de membresía (v11): se cobra solo dentro de ellos. Sin períodos cargados → regla antigua.
+    const perBy = new Map();
+    (state.periodos || []).forEach(p => {
+        if (!perBy.has(p.socio_id)) perBy.set(p.socio_id, []);
+        perBy.get(p.socio_id).push({ ini: absFromISO(p.fecha_inicio), fin: p.fecha_termino ? absFromISO(p.fecha_termino) : Infinity });
+    });
+    const condBy = new Map();
+    (state.ajustes || []).forEach(a => condBy.set(a.socio_id, (condBy.get(a.socio_id) || 0) + Number(a.monto)));
     return state.socios.map(s => {
-        const ingAbs = s.fecha_ingreso ? absFromISO(s.fecha_ingreso) : CONTROL_ABS;
-        const primer = Math.max(ingAbs, CONTROL_ABS);
         const susp = isSalida(s.estado);
-        const salidaAbs = susp ? (s.fecha_salida ? absFromISO(s.fecha_salida) : curAbs) : Infinity;
+        let pers = perBy.get(s.id);
+        if (!pers || !pers.length) {
+            const ingAbs = s.fecha_ingreso ? absFromISO(s.fecha_ingreso) : CONTROL_ABS;
+            pers = [{ ini: ingAbs, fin: susp ? (s.fecha_salida ? absFromISO(s.fecha_salida) : curAbs) : Infinity }];
+        }
+        const primer = Math.max(Math.min(...pers.map(p => p.ini)), CONTROL_ABS);
+        const enClub = a => pers.some(p => a >= p.ini && a <= p.fin);
+        const condonado = condBy.get(s.id) || 0;
         const cuotaBase = s.cuota_mensual ?? CUOTA_BASE;
         const ap = aperBy.get(s.id);
         const saldoApertura = ap ? Number(ap.saldo) : 0;   // + a favor / - deuda 2025
         // FIFO: el saldo de apertura entra como "primer pago" (o primera deuda) del vaso
         const totalPagado = (pagadoBy.get(s.id) || 0) + saldoApertura;
+        const vaso = totalPagado + condonado;   // lo condonado por la directiva cubre deuda, igual que un pago
         const nv = novBy.get(s.id) || [];
         const monthMap = {};
         let exig = 0;
         for (let a = CONTROL_ABS; a <= maxAbs; a++) {
             if (a < primer) { monthMap[a] = { st:'na', lb:'—' }; continue; }
-            if (susp && a > salidaAbs) { monthMap[a] = { st:'susp', lb:'S' }; continue; }
+            if (!enClub(a)) { monthMap[a] = { st:'susp', lb:'S' }; continue; }
             if (a > curAbs) { monthMap[a] = { st:'future', lb:'·' }; continue; }
             const vig = nv.filter(n => a >= n.fi && a <= n.ft);
             const factor = vig.length ? Math.min(...vig.map(n => n.f)) : 1;
@@ -772,12 +794,12 @@ function computeEstado() {
             const isCur = a === curAbs, req = !(isCur && !lastWeek);
             if (req) exig += cuotaMes;
             const meta = req ? exig : exig + cuotaMes;
-            const paid = totalPagado >= meta;
+            const paid = vaso >= meta;
             const st = paid ? 'paid' : (isCur && !lastWeek ? 'future' : 'unpaid');
             monthMap[a] = { st, lb: paid ? '✓' : st === 'future' ? '·' : '✗', exc: factor < 1, cuotaMes, meta };
         }
-        const deuda = Math.max(0, exig - totalPagado);
-        return { ...s, susp, monthMap, totalPagado, saldoApertura, aperturaAprobada: !!ap?.aprobado, exig, deuda, impagos: deuda > 0 && cuotaBase > 0 ? Math.ceil(deuda / cuotaBase) : 0 };
+        const deuda = Math.max(0, exig - vaso);
+        return { ...s, susp, monthMap, totalPagado, saldoApertura, condonado, aperturaAprobada: !!ap?.aprobado, exig, deuda, impagos: deuda > 0 && cuotaBase > 0 ? Math.ceil(deuda / cuotaBase) : 0 };
     }).sort((a, b) => b.deuda - a.deuda || a.nombre.localeCompare(b.nombre));
 }
 
@@ -1236,6 +1258,26 @@ async function aprobarAperturas() {
     });
 }
 
+// Historial de membresía (v11)
+const periodosDe = id => (state.periodos || []).filter(p => p.socio_id === id).sort((a, b) => a.fecha_inicio.localeCompare(b.fecha_inicio));
+const ajustesDe = id => (state.ajustes || []).filter(a => a.socio_id === id).sort((a, b) => a.fecha.localeCompare(b.fecha));
+const fmtF = iso => iso ? iso.split('-').reverse().join('-') : '';
+function historialSocio(id) {
+    const per = periodosDe(id), aj = ajustesDe(id);
+    if (!per.length && !aj.length) return '';
+    const ev = [];
+    per.forEach((p, i) => {
+        ev.push({ f: p.fecha_inicio, t: i === 0 ? 'Ingreso' : 'Reingreso', c: 'text-emerald-700', n: i === 0 ? '' : (p.nota || '') });
+        if (p.fecha_termino) ev.push({ f: p.fecha_termino, t: 'Salida · ' + (p.motivo_termino || 'término'), c: 'text-rose-600', n: '' });
+    });
+    aj.forEach(a => ev.push({ f: a.fecha, t: 'Condonación ' + fmt(a.monto), c: 'text-sky-700', n: a.nota || '' }));
+    ev.sort((a, b) => a.f.localeCompare(b.f));
+    return `<div class="col-span-2 md:col-span-5 border-t border-slate-100 pt-2 mt-1">
+        <p class="text-[10px] font-bold text-slate-500 uppercase mb-1">Historial en el club</p>
+        <div class="flex flex-wrap gap-x-5 gap-y-1">${ev.map(e => `<span class="text-[11px]"><span class="mono text-slate-400">${fmtF(e.f)}</span> <b class="${e.c}">${esc(e.t)}</b>${e.n ? ` <span class="text-slate-500">· ${esc(e.n)}</span>` : ''}</span>`).join('')}</div>
+      </div>`;
+}
+
 function viewSocios() {
     const e = state.editSocio, s = e && e !== 'new' ? socioById(e) : {};
     const form = e ? `<form onsubmit="saveSocio(event)" class="card p-4 mb-4 grid grid-cols-2 md:grid-cols-5 gap-2 items-end">
@@ -1246,7 +1288,9 @@ function viewSocios() {
         <label class="text-[10px] font-bold text-slate-500">Ingreso<input name="fecha_ingreso" type="date" class="inp w-full mt-1" value="${s.fecha_ingreso || ''}"></label>
         <label class="text-[10px] font-bold text-slate-500">Salida<input name="fecha_salida" type="date" class="inp w-full mt-1" value="${s.fecha_salida || ''}"></label>
         <label class="text-[10px] font-bold text-slate-500">Rol<select name="rol" class="inp w-full mt-1">${['socio','directiva','admin'].map(x => `<option ${x === (s.rol || 'socio') ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
-        <div class="flex gap-2"><button class="btn btn-p">Guardar</button><button type="button" class="btn btn-g" onclick="setState({editSocio:null})">Cancelar</button></div>
+        <div class="flex gap-2"><button class="btn btn-p">Guardar</button><button type="button" class="btn btn-g" onclick="setState({editSocio:null})">Cancelar</button>
+          ${e !== 'new' && isSalida(s.estado) ? `<button type="button" class="btn btn-g text-emerald-700" onclick="state.editSocio=null; abrirModal('reincorporar', ${s.id})">↺ Reincorporar</button>` : ''}</div>
+        ${e !== 'new' ? historialSocio(s.id) : ''}
       </form>` : '';
 
     const socios = [...state.socios].sort((a, b) => a.nombre.localeCompare(b.nombre));
@@ -1261,9 +1305,10 @@ function viewSocios() {
           <tbody>${socios.map(x => `<tr class="border-b border-slate-50 hover:bg-slate-50">
             <td class="py-1.5 font-medium">${esc(x.nombre)}</td><td class="mono text-[10px]">${esc(x.rut)}</td>
             <td><span class="text-[10px] font-bold ${isSalida(x.estado) ? 'text-rose-600' : 'text-emerald-700'}">${esc(x.estado)}</span></td>
-            <td class="mono text-[10px]">${x.fecha_ingreso || ''}</td><td class="mono text-[10px]">${x.fecha_salida || ''}</td>
+            <td class="mono text-[10px]">${x.fecha_ingreso || ''}${(() => { const ps = periodosDe(x.id); return ps.length > 1 ? `<br><span class="text-emerald-700 font-bold">↺ ${ps[ps.length - 1].fecha_inicio}</span>` : ''; })()}</td>
+            <td class="mono text-[10px]">${x.fecha_salida || (() => { const ps = periodosDe(x.id).filter(p => p.fecha_termino); return ps.length ? `<span class="text-slate-400">${ps[ps.length - 1].fecha_termino}</span>` : ''; })()}</td>
             <td class="text-right mono">${fmt(x.cuota_mensual)}</td><td class="text-center text-[10px]">${x.rol}</td>
-            <td class="text-right"><button class="text-[11px] font-bold text-sky-700 hover:underline" onclick="setState({editSocio:${x.id}}); window.scrollTo(0,0)">Editar</button></td></tr>`).join('')}</tbody></table></div>
+            <td class="text-right whitespace-nowrap">${isSalida(x.estado) ? `<button class="text-[11px] font-bold text-emerald-700 hover:underline mr-2" onclick="abrirModal('reincorporar', ${x.id})">Reincorporar</button>` : ''}<button class="text-[11px] font-bold text-sky-700 hover:underline" onclick="setState({editSocio:${x.id}}); window.scrollTo(0,0)">Editar</button></td></tr>`).join('')}</tbody></table></div>
       </div>
       <div class="flex flex-col gap-4">
         <div class="card p-4">
@@ -1484,6 +1529,7 @@ function viewModal() {
     if (md.tipo === 'recordar') { ({ titulo, cuerpo, sinGuardar } = modalRecordar(md, campo)); }
     else if (md.tipo === 'config') { ({ titulo, cuerpo } = modalConfigCobranza(campo)); }
     else if (md.tipo === 'envio') { ({ titulo, cuerpo, sinGuardar } = modalEnvio(campo)); }
+    else if (md.tipo === 'reincorporar') { ({ titulo, cuerpo } = modalReincorporar(md, campo)); }
     else if (md.tipo === 'apertura') {
         const a = (state.aperturas || []).find(x => x.socio_id === md.id); const so = socioById(md.id);
         titulo = 'Ajustar saldo de apertura';
@@ -1530,14 +1576,41 @@ function viewModal() {
       <form onsubmit="guardarModal(event)" class="card p-5 w-full max-w-lg max-h-[90vh] overflow-y-auto">
         <div class="flex justify-between items-center mb-4"><h2 class="font-bold text-slate-800">${titulo}</h2><button type="button" class="text-slate-400 text-lg" onclick="cerrarModal()">×</button></div>
         ${cuerpo}
-        <div class="flex justify-between mt-5">${md.id ? `<button type="button" class="btn btn-g text-rose-600" onclick="eliminarModal()">Eliminar</button>` : '<span></span>'}
+        <div class="flex justify-between mt-5">${md.id && (md.tipo === 'meta' || md.tipo === 'ausp') ? `<button type="button" class="btn btn-g text-rose-600" onclick="eliminarModal()">Eliminar</button>` : '<span></span>'}
           <div class="flex gap-2"><button type="button" class="btn btn-g" onclick="cerrarModal()">${sinGuardar ? 'Cerrar' : 'Cancelar'}</button>${sinGuardar ? '' : '<button class="btn btn-p">Guardar</button>'}</div></div>
       </form></div>`;
+}
+function modalReincorporar(md, campo) {
+    const so = socioById(md.id), est = computeEstado().find(x => x.id === md.id);
+    const per = periodosDe(md.id), ult = per[per.length - 1];
+    const hoy = new Date(), sug = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}-01`;
+    const deuda = est?.deuda || 0;
+    return { titulo: 'Reincorporar socio', cuerpo: `
+      <p class="text-sm font-bold text-slate-800">${esc(so?.nombre)}</p>
+      <p class="text-[11px] text-slate-500 mb-3">${esc(so?.estado)}${ult?.fecha_termino ? ' desde el ' + fmtF(ult.fecha_termino) : ''} · deuda congelada a su salida: <b class="mono ${deuda ? 'text-rose-600' : 'text-emerald-700'}">${fmt(deuda)}</b>
+        (cuotas hasta su salida ${fmt(est?.exig || 0)}, saldo 2025 ${fmt(est?.saldoApertura || 0)}, pagado ${fmt((est?.totalPagado || 0) - (est?.saldoApertura || 0))}).</p>
+      <div class="grid grid-cols-2 gap-3">
+        ${campo('Fecha de reingreso', `<input name="fecha" type="date" required class="inp w-full mt-1" value="${sug}">`)}
+        ${campo('Deuda que se condona', `<input name="condonar" type="number" min="0" step="1" class="inp w-full mt-1 mono" value="${deuda}">`)}
+        <div class="col-span-2">${campo('Acuerdo / acta (queda en el historial)', `<input name="nota" required class="inp w-full mt-1" placeholder="ej. Directiva acepta saldar deuda con pago de $80.000 (30-11-2026)">`)}</div>
+      </div>
+      <p class="text-[11px] text-slate-500 mt-3 leading-relaxed">• Se cobra de nuevo desde el mes de reingreso. Los meses entre su salida y el reingreso <b>no se cobran</b>.<br>
+        • La suspensión anterior queda registrada en el historial.<br>
+        • Si no hubo acuerdo de condonación, deja <b>0</b>: su deuda anterior seguirá pendiente.</p>` };
 }
 async function guardarModal(ev) {
     ev.preventDefault();
     const f = new FormData(ev.target), v = k => (f.get(k) ?? '').toString().trim(), num = k => v(k) === '' ? null : parseInt(v(k));
     const md = state.modal; let tabla, rec;
+    if (md.tipo === 'reincorporar') {
+        const so = socioById(md.id), cond = num('condonar') || 0;
+        if (!confirm(`¿Reincorporar a ${so?.nombre} desde el ${fmtF(v('fecha'))}${cond ? ` condonando ${fmt(cond)}` : ' sin condonar deuda'}?`)) return;
+        return withBusy('Reincorporando...', async () => {
+            const { error } = await sb.rpc('reincorporar_socio', { p_socio: md.id, p_fecha: v('fecha'), p_condonar: cond, p_nota: v('nota') || null });
+            if (error) throw error;
+            state.modal = null; await loadAll(); toast(`${so?.nombre} reincorporado. Historial actualizado.`);
+        });
+    }
     if (md.tipo === 'config') {
         const keys = ['banco', 'tipo_cuenta', 'numero_cuenta', 'titular', 'rut_titular', 'email_comprobante', 'plantilla_mensaje', 'plantilla_aviso'];
         const upd = Object.fromEntries(keys.map(k => [k, (f.get(k) ?? '').toString()])); upd.updated_at = new Date().toISOString();
